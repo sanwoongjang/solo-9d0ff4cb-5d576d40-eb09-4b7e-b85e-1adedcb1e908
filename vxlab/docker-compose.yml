@@ -7,7 +7,12 @@ services:
       - "8000:8000"
     environment:
       PORT: "8000"
+      # Same-shape local JSON can be bind-mounted and selected here.
+      VXLAB_SCENARIO: "${VXLAB_SCENARIO:-/app/samples/scenario_10000.json}"
     restart: unless-stopped
     read_only: true
     tmpfs:
       - /tmp
+    # Uncomment to replay a record from the host instead of the shipped one:
+    # volumes:
+    #   - ./samples:/app/samples:ro

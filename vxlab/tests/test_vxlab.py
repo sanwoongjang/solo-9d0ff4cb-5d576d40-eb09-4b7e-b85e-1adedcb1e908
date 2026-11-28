@@ -1,22 +1,35 @@
 """Self tests for the replay engine and the Flask API.
 
 Run from the vxlab directory:
-    python -I tests/test_vxlab.py
+    python3 -I tests/test_vxlab.py          # engine only (stdlib)
+    PYTHONPATH=.pylibs tests/test_vxlab.py  # + Flask API tests
 """
 
+import json
 import os
 import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
 
-from engine import normalize_mac, normalize_vni, probe, replay  # noqa: E402
-from scenario import build_scenario  # noqa: E402
+from engine import (  # noqa: E402
+    MAX_REPLAY_STEPS,
+    RESIDENT_STATE_LIMIT,
+    ReplayStore,
+    normalize_mac,
+    normalize_vni,
+    probe,
+    replay,
+    state_to_dict,
+)
+from scenario import build_scenario, validate_scenario  # noqa: E402
+from tools_gen import build_long_scenario  # noqa: E402
 
 MOVE = "00:1a:2b:3c:4d:5e"
 STATIC = "00:0c:29:77:88:99"
 VTEP_IDS = {"leaf1", "leaf2", "leaf3", "leaf4"}
 SENDERS = ["leaf2", "leaf3"]
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
 
 class EngineTest(unittest.TestCase):
@@ -43,11 +56,9 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(s0.attachment[(100, MOVE)], "leaf1")
         self.assertEqual(s0.attachment[(200, MOVE)], "leaf1")
         self.assertEqual(s1.attachment[(100, MOVE)], "leaf4")
-        # VNI 200 attachment never moves
         for s in self.states:
             self.assertEqual(s.attachment[(200, MOVE)], "leaf1")
             self.assertEqual(s.attachment[(100, STATIC)], "leaf1")
-        # step 5: control plane ahead, not yet attached on leaf3
         self.assertNotIn((100, MOVE), s5.attachment)
         self.assertEqual(s6.attachment[(100, MOVE)], "leaf3")
 
@@ -59,36 +70,28 @@ class EngineTest(unittest.TestCase):
             self.assertEqual(rib[(200, MOVE)].origin, "leaf1")
 
     def test_higher_seq_preempts_and_tie_breaks(self):
-        # step 2: leaf2 got seq 200 from leaf4, leaf3 still only has leaf1 seq100
         s2 = self.states[2]
         self.assertEqual(s2.ribs["leaf2"][(100, MOVE)].origin, "leaf4")
         self.assertEqual(s2.ribs["leaf2"][(100, MOVE)].seq, 200)
         self.assertEqual(s2.ribs["leaf3"][(100, MOVE)].origin, "leaf1")
         self.assertEqual(s2.ribs["leaf3"][(100, MOVE)].seq, 100)
-        # lower-seq re-advertisement must never replace a higher one
+
         from engine import Route
         r1 = Route(100, MOVE, "leaf9", 300, 1)
         r2 = Route(100, MOVE, "leaf8", 300, 2)
         best = min((r1, r2), key=lambda r: (-r.seq, r.origin))
-        self.assertEqual(best.origin, "leaf8")  # tie -> lower origin id
+        self.assertEqual(best.origin, "leaf8")
 
     def test_withdraw_only_removes_same_origin(self):
         s3 = self.states[3]
-        # leaf3's only route (leaf1 origin) is gone -> ingress miss
         self.assertNotIn((100, MOVE), s3.ribs["leaf3"])
-        # leaf2 keeps leaf4's route; leaf1 withdraw does not touch it
         self.assertEqual(s3.ribs["leaf2"][(100, MOVE)].origin, "leaf4")
-        # VNI 200 route from leaf1 is unaffected by the VNI 100 withdraw
         self.assertEqual(s3.ribs["leaf3"][(200, MOVE)].origin, "leaf1")
-        # event effects are recorded per receiver. leaf2 *did* hold leaf1's
-        # source route (hidden behind leaf4's higher seq), so it is removed
-        # too, but the best route displayed stays leaf4.
         wd = [e for e in s3.control_events if e["kind"] == "withdraw"][0]
         effects = {r["vtep"]: r["effect"] for r in wd["receivers"]}
         self.assertEqual(effects["leaf3"], "withdrawn")
         self.assertEqual(effects["leaf2"], "withdrawn")
         self.assertEqual(s3.ribs["leaf2"][(100, MOVE)].origin, "leaf4")
-        # step 5: leaf1 never received leaf4's advertisement -> withdraw no_match
         wd5 = [
             e for e in self.states[5].control_events
             if e["kind"] == "withdraw" and e["origin"] == "leaf4"
@@ -101,12 +104,9 @@ class EngineTest(unittest.TestCase):
         for s in self.states:
             r100 = s.ribs["leaf2"].get((100, MOVE))
             r200 = s.ribs["leaf2"].get((200, MOVE))
-            # blue VM never moves: VNI 200 route stays leaf1 throughout
             self.assertIsNotNone(r200)
             self.assertEqual(r200.origin, "leaf1")
             self.assertEqual(r200.vni, 200)
-            # keys are independent: a missing/moved VNI100 entry never
-            # disturbs the VNI200 entry even though the MAC is identical
             if r100 is not None:
                 self.assertEqual(r100.vni, 100)
 
@@ -114,45 +114,38 @@ class EngineTest(unittest.TestCase):
         def p(step, sender, vni=100, mac=MOVE):
             return probe(self.states[step], sender, vni, mac, VTEP_IDS)
 
-        # step 0: both deliver to leaf1
         for sender in SENDERS:
             r = p(0, sender)
             self.assertTrue(r["delivered"], sender)
             self.assertEqual(r["selected_vtep"], "leaf1")
 
-        # step 1: stale RIB -> egress VNI miss on both (VM now on leaf4)
         for sender in SENDERS:
             r = p(1, sender)
             self.assertFalse(r["delivered"])
             self.assertEqual(r["drop_stage"], "egress_vni_miss")
             self.assertEqual(r["selected_vtep"], "leaf1")
 
-        # step 2: senders diverge
-        self.assertTrue(p(2, "leaf2")["delivered"])  # leaf4 route + VM on leaf4
+        self.assertTrue(p(2, "leaf2")["delivered"])
         r3 = p(2, "leaf3")
         self.assertFalse(r3["delivered"])
         self.assertEqual(r3["selected_vtep"], "leaf1")
         self.assertEqual(r3["drop_stage"], "egress_vni_miss")
 
-        # step 3: leaf3 has no route at all -> ingress miss
         r3 = p(3, "leaf3")
         self.assertFalse(r3["delivered"])
         self.assertIsNone(r3["selected_vtep"])
         self.assertEqual(r3["drop_stage"], "ingress_lookup_miss")
         self.assertTrue(p(3, "leaf2")["delivered"])
 
-        # step 4: reconverged, both deliver
         for sender in SENDERS:
             self.assertTrue(p(4, sender)["delivered"])
 
-        # step 5: control ahead of data -> egress miss toward leaf3
         for sender in SENDERS:
             r = p(5, sender)
             self.assertFalse(r["delivered"])
             self.assertEqual(r["selected_vtep"], "leaf3")
             self.assertEqual(r["drop_stage"], "egress_vni_miss")
 
-        # step 6: final convergence
         for sender in SENDERS:
             self.assertTrue(p(6, sender)["delivered"])
 
@@ -167,6 +160,234 @@ class EngineTest(unittest.TestCase):
         r = probe(self.states[6], "leaf2", 100, "aa:bb:cc:dd:ee:ff", VTEP_IDS)
         self.assertFalse(r["delivered"])
         self.assertEqual(r["drop_stage"], "ingress_lookup_miss")
+
+    def test_withdraw_falls_back_to_valid_alternative(self):
+        """Preferred route withdrawn -> best remaining advertisement wins."""
+        scenario = {
+            "id": "fallback",
+            "title": "fallback sample",
+            "vteps": [
+                {"id": "leaf1", "ip": "1.1.1.1"},
+                {"id": "leaf2", "ip": "1.1.1.2"},
+                {"id": "leaf3", "ip": "1.1.1.3"},
+                {"id": "leaf4", "ip": "1.1.1.4"},
+            ],
+            "senders": ["leaf2"],
+            "steps": [
+                {
+                    "title": "both origins advertise",
+                    "events": [
+                        {"type": "attach", "vni": 100, "mac": MOVE, "vtep": "leaf1"},
+                        {"type": "advertise", "vni": 100, "mac": MOVE,
+                         "origin": "leaf1", "seq": 300, "receivers": ["leaf2"]},
+                        {"type": "advertise", "vni": 100, "mac": MOVE,
+                         "origin": "leaf3", "seq": 200, "receivers": ["leaf2"]},
+                    ],
+                },
+                {
+                    "title": "preferred origin withdraws",
+                    "events": [
+                        {"type": "withdraw", "vni": 100, "mac": MOVE,
+                         "origin": "leaf1", "seq": 300, "receivers": ["leaf2"]},
+                    ],
+                },
+                {
+                    "title": "vm attached on the alternative",
+                    "events": [
+                        {"type": "detach", "vni": 100, "mac": MOVE, "vtep": "leaf1"},
+                        {"type": "attach", "vni": 100, "mac": MOVE, "vtep": "leaf3"},
+                    ],
+                },
+            ],
+        }
+        states = replay(scenario)
+        self.assertEqual(states[0].ribs["leaf2"][(100, MOVE)].origin, "leaf1")
+        # after the withdraw the seq 200 leaf3 route is still valid -> active
+        self.assertEqual(states[1].ribs["leaf2"][(100, MOVE)].origin, "leaf3")
+        self.assertEqual(states[1].ribs["leaf2"][(100, MOVE)].seq, 200)
+        # step 1: RIB -> leaf3, actual attachment still leaf1 -> egress miss
+        r = probe(states[1], "leaf2", 100, MOVE, VTEP_IDS)
+        self.assertFalse(r["delivered"])
+        self.assertEqual(r["selected_vtep"], "leaf3")
+        self.assertEqual(r["drop_stage"], "egress_vni_miss")
+        # step 2: attachment follows the still-valid alternative -> delivered
+        r = probe(states[2], "leaf2", 100, MOVE, VTEP_IDS)
+        self.assertTrue(r["delivered"])
+        self.assertEqual(r["selected_vtep"], "leaf3")
+
+    def test_probe_uses_queried_step_attachment(self):
+        """Delivery must be judged against the attachment of the queried step."""
+        store = ReplayStore(build_scenario())
+        # Same RIB destination (leaf1) in steps 0 and 1; only the attachment
+        # differs, so the verdict may only differ because of the step queried.
+        r_s0 = probe(store.probe_state_at(0), "leaf2", 100, MOVE, VTEP_IDS)
+        r_s1 = probe(store.probe_state_at(1), "leaf2", 100, MOVE, VTEP_IDS)
+        self.assertEqual(r_s0["selected_vtep"], "leaf1")
+        self.assertEqual(r_s1["selected_vtep"], "leaf1")
+        self.assertTrue(r_s0["delivered"])
+        self.assertFalse(r_s1["delivered"])
+        self.assertEqual(r_s1["drop_stage"], "egress_vni_miss")
+        # Same RIB destination (leaf3) in steps 5 and 6; attachment appears
+        # only at step 6.
+        r_s5 = probe(store.probe_state_at(5), "leaf2", 100, MOVE, VTEP_IDS)
+        r_s6 = probe(store.probe_state_at(6), "leaf2", 100, MOVE, VTEP_IDS)
+        self.assertEqual(r_s5["selected_vtep"], "leaf3")
+        self.assertEqual(r_s6["selected_vtep"], "leaf3")
+        self.assertFalse(r_s5["delivered"])
+        self.assertEqual(r_s5["drop_stage"], "egress_vni_miss")
+        self.assertTrue(r_s6["delivered"])
+
+
+class LongRecordTest(unittest.TestCase):
+    """10,000-step record: bounded state, bounded replay, order independence."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scenario = build_long_scenario()
+        cls.steps = len(cls.scenario["steps"])
+        cls.store = ReplayStore(cls.scenario)
+        # Reference: materialise every state from step 0 (short-record helper).
+        cls.reference = replay(cls.scenario)
+
+    def test_step_count(self):
+        self.assertEqual(self.steps, 10_000)
+        self.assertEqual(len(self.reference), 10_000)
+
+    def test_resident_state_limit(self):
+        self.assertLessEqual(self.store.resident_states, RESIDENT_STATE_LIMIT)
+        # 62 persistent checkpoints + replay workspace + returned RIB
+        self.assertEqual(self.store.resident_states, 64)
+        self.assertEqual(len(self.store._checkpoints), 62)
+        self.assertLessEqual(self.store.resident_states, 64)
+
+    def test_attachment_log_stored_once(self):
+        self.assertEqual(self.store.attachment_log_copies, 1)
+        expected = len(self.reference[-1].attachment_log)
+        self.assertEqual(self.store.attachment_log_size, expected)
+
+    def test_replay_bounded(self):
+        # A worst-case query: the step just before a checkpoint's successor.
+        probes = [0, 199, 200, 201, 5_001, 7_890, 9_998, self.steps - 1]
+        for idx in probes:
+            self.store.state_at(idx)
+        self.assertLessEqual(self.store.stats()["max_step_replay"], MAX_REPLAY_STEPS)
+        self.assertLessEqual(self.store.stats()["max_probe_replay"], MAX_REPLAY_STEPS)
+
+    def test_any_order_matches_full_replay(self):
+        rng = __import__("random").Random(20261128)
+        indices = list(range(self.steps))
+        rng.shuffle(indices)
+        indices = indices[:300] + [0, 1, 199, 200, 201, 5_000, 9_999]
+        senders = self.scenario["senders"]
+        for idx in indices:
+            state = self.store.state_at(idx)
+            ref = self.reference[idx]
+            self.assertEqual(
+                state_to_dict(state, self.scenario["vteps"], senders),
+                state_to_dict(ref, self.scenario["vteps"], senders),
+                idx,
+            )
+            self.assertEqual(state_to_dict(
+                self.store.probe_state_at(idx), self.scenario["vteps"], senders
+            )["ribs"], state_to_dict(ref, self.scenario["vteps"], senders)["ribs"])
+
+    def test_backward_jumps_are_consistent(self):
+        # Visit in descending order (like a user paging backwards) and then
+        # jump back to the start; results must be identical every time.
+        picks = [9_999, 7_000, 6_999, 400, 399, 1, 0, 9_999]
+        senders = self.scenario["senders"]
+        seen = {}
+        for idx in picks:
+            data = state_to_dict(
+                self.store.state_at(idx), self.scenario["vteps"], senders
+            )
+            key = json.dumps(data, sort_keys=True)
+            seen.setdefault(idx, set()).add(key)
+        for idx, variants in seen.items():
+            self.assertEqual(len(variants), 1, idx)
+            self.assertEqual(
+                variants.pop(),
+                json.dumps(
+                    state_to_dict(
+                        self.reference[idx], self.scenario["vteps"], senders
+                    ),
+                    sort_keys=True,
+                ),
+            )
+
+    def test_withdraw_fallback_on_long_record(self):
+        """Find a step where a preferred advertisement was withdrawn and the
+        RIB switched to a still-valid alternative; the probe must use it."""
+        scenario = self.scenario
+        switch = None
+        for idx in range(1, len(scenario["steps"])):
+            for ev in scenario["steps"][idx]["events"]:
+                if ev["type"] != "withdraw":
+                    continue
+                prev = self.reference[idx - 1].ribs["leaf2"].get((100, ev["mac"]))
+                now = self.reference[idx].ribs["leaf2"].get((100, ev["mac"]))
+                if prev and now and prev.origin != now.origin and prev.origin == ev["origin"]:
+                    switch = (idx, ev["mac"], prev, now)
+                    break
+            if switch:
+                break
+        self.assertIsNotNone(switch, "long record should exercise withdraw fallback")
+        idx, mac, before, after = switch
+        self.assertLess(after.seq, before.seq)  # fell back to a lower seq
+        state = self.store.state_at(idx)
+        self.assertEqual(state.ribs["leaf2"][(100, mac)].origin, after.origin)
+        result = probe(state, "leaf2", 100, mac, VTEP_IDS)
+        self.assertEqual(result["selected_vtep"], after.origin)
+        self.assertEqual(
+            result["delivered"],
+            state.attachment.get((100, mac)) == after.origin,
+        )
+
+    def test_probe_order_independence_on_long_record(self):
+        """Probe results must match a from-scratch replay in any query order."""
+        rng = __import__("random").Random(7)
+        indices = rng.sample(range(self.steps), 120)
+        for idx in indices:
+            got = self.store.probe_state_at(idx)
+            ref = self.reference[idx]
+            for sender in self.scenario["senders"]:
+                for mac in (
+                    self.scenario["vms"][idx % len(self.scenario["vms"])]["mac"],
+                    "aa:bb:cc:dd:ee:ff",
+                ):
+                    self.assertEqual(
+                        probe(got, sender, 100, mac, VTEP_IDS),
+                        probe(ref, sender, 100, mac, VTEP_IDS),
+                        (idx, sender, mac),
+                    )
+
+
+class ScenarioLoadingTest(unittest.TestCase):
+    def test_shipped_10k_sample_matches_shape(self):
+        path = os.path.join(ROOT, "samples", "scenario_10000.json")
+        self.assertTrue(os.path.exists(path), "shipped 10k sample missing")
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        validate_scenario(data)
+        self.assertEqual(len(data["steps"]), 10_000)
+        self.assertEqual(data["senders"], SENDERS)
+        # loading it must not materialise 10k states
+        store = ReplayStore(data)
+        self.assertLessEqual(store.resident_states, RESIDENT_STATE_LIMIT)
+        self.assertLessEqual(len(store._checkpoints), 62)
+
+    def test_validate_rejects_bad_shape(self):
+        for bad in ({}, {"id": "x", "title": "y", "vteps": [], "steps": []}):
+            with self.assertRaises(ValueError):
+                validate_scenario(bad)
+        with self.assertRaises(ValueError):
+            validate_scenario(
+                {
+                    "id": "x", "title": "y",
+                    "vteps": [{"id": "leaf1"}], "senders": ["leaf9"],
+                    "steps": [{"title": "s", "events": []}],
+                }
+            )
 
 
 class FlaskApiTest(unittest.TestCase):
@@ -208,6 +429,13 @@ class FlaskApiTest(unittest.TestCase):
         self.assertEqual(self.client.get("/api/probe?step=0&vni=100&mac=zz").status_code, 400)
         self.assertEqual(self.client.get("/api/probe?step=99&vni=100&mac=" + MOVE).status_code, 400)
         self.assertEqual(self.client.get("/api/steps/99").status_code, 404)
+
+    def test_runtime_reports_limits(self):
+        data = self.client.get("/api/runtime").get_json()
+        self.assertLessEqual(data["resident_states"], RESIDENT_STATE_LIMIT)
+        self.assertLessEqual(data["max_step_replay"], MAX_REPLAY_STEPS)
+        self.assertLessEqual(data["max_probe_replay"], MAX_REPLAY_STEPS)
+        self.assertEqual(data["attachment_log_copies"], 1)
 
 
 if __name__ == "__main__":

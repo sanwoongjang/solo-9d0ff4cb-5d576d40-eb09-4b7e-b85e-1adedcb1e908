@@ -6,3 +6,5 @@ __pycache__/
 tests/
 README.md
 run_local.sh
+samples/*.json
+!samples/scenario_10000.json

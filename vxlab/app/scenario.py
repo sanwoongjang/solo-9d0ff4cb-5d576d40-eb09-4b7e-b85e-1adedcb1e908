@@ -1,11 +1,18 @@
-"""Built-in offline migration sample.
+"""Built-in offline migration sample and JSON scenario loading.
 
 Topology: four VTEPs (leaf1..leaf4), leaf2/leaf3 are the two sample senders
 that are compared on every step.  Two VNIs (100 red, 200 blue) run in
 parallel and deliberately contain the same MAC ``00:1a:2b:3c:4d:5e``.
+
+A local JSON file with the same structure (``id`` / ``title`` / ``vteps`` /
+``senders`` / ``vms`` / ``steps``) can be supplied at start-up via the
+``VXLAB_SCENARIO`` environment variable or as the first command-line argument.
 """
 
 from __future__ import annotations
+
+import json
+from typing import Any
 
 
 def build_scenario() -> dict:
@@ -165,3 +172,52 @@ def build_scenario() -> dict:
         "vms": vms,
         "steps": steps,
     }
+
+
+# ---------------------------------------------------------------------------
+# local JSON scenario loading
+# ---------------------------------------------------------------------------
+
+def validate_scenario(data: Any) -> dict:
+    """Check the on-disk scenario has the same shape as the built-in one."""
+    if not isinstance(data, dict):
+        raise ValueError("scenario JSON must be an object")
+    for key in ("id", "title", "vteps", "steps"):
+        if key not in data:
+            raise ValueError(f"scenario is missing required key: {key}")
+
+    vteps = data["vteps"]
+    if not isinstance(vteps, list) or not vteps:
+        raise ValueError("scenario.vteps must be a non-empty list")
+    vtep_ids = set()
+    for vtep in vteps:
+        if not isinstance(vtep, dict) or not isinstance(vtep.get("id"), str):
+            raise ValueError("each VTEP needs a string id")
+        if vtep["id"] in vtep_ids:
+            raise ValueError(f"duplicate VTEP id: {vtep['id']}")
+        vtep_ids.add(vtep["id"])
+
+    senders = data.get("senders", [])
+    if not isinstance(senders, list):
+        raise ValueError("scenario.senders must be a list")
+    for sender in senders:
+        if sender not in vtep_ids:
+            raise ValueError(f"unknown sender VTEP: {sender}")
+
+    steps = data["steps"]
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("scenario.steps must be a non-empty list")
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict) or not isinstance(step.get("title"), str):
+            raise ValueError(f"step {idx} needs a string title")
+        if not isinstance(step.get("events", []), list):
+            raise ValueError(f"step {idx} events must be a list")
+
+    return data
+
+
+def load_scenario(path: str) -> dict:
+    """Load and validate a local JSON scenario file."""
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    return validate_scenario(data)

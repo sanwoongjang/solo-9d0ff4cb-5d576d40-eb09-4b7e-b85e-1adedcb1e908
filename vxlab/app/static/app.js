@@ -4,9 +4,16 @@
 
   const META = window.STEPS_META;
   const SCENARIO = window.SCENARIO;
+  // For long records the server omits the per-step titles; use the count so
+  // navigation stays correct without shipping 10k titles into the page.
+  const STEP_COUNT = SCENARIO.step_count || META.length;
   const VTEP_MAP = Object.fromEntries(SCENARIO.vteps.map((v) => [v.id, v]));
   let current = 0;
-  let lastForm = { vni: "100", mac: "00:1a:2b:3c:4d:5e" };
+  const DEFAULT_VM = (SCENARIO.vms && SCENARIO.vms[0]) || {
+    vni: "100",
+    mac: "00:1a:2b:3c:4d:5e",
+  };
+  let lastForm = { vni: String(DEFAULT_VM.vni), mac: DEFAULT_VM.mac };
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) =>
@@ -19,15 +26,26 @@
   // --------------------------------------------------------------------------
 
   const select = $("step-select");
-  META.forEach((s) => {
-    const opt = document.createElement("option");
-    opt.value = s.index;
-    opt.textContent = `${s.index} · ${s.title}`;
-    select.appendChild(opt);
-  });
+  // Only populate the dropdown with a bounded number of options; a 10,000
+  // step record would otherwise build 10,000 DOM nodes up front.
+  const MAX_SELECT_OPTIONS = 500;
+  if (META.length <= MAX_SELECT_OPTIONS) {
+    META.forEach((s) => {
+      const opt = document.createElement("option");
+      opt.value = s.index;
+      opt.textContent = `${s.index} · ${s.title}`;
+      select.appendChild(opt);
+    });
+  } else {
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = `共 ${STEP_COUNT} 步，请用跳转/上下步`;
+    select.appendChild(placeholder);
+    select.disabled = true;
+  }
 
   function gotoStep(idx) {
-    idx = Math.max(0, Math.min(META.length - 1, idx));
+    idx = Math.max(0, Math.min(STEP_COUNT - 1, idx));
     current = idx;
     Promise.all([
       fetch(`/api/steps/${idx}`).then((r) => r.json()),
@@ -50,10 +68,23 @@
   $("btn-first").addEventListener("click", () => gotoStep(0));
   $("btn-prev").addEventListener("click", () => gotoStep(current - 1));
   $("btn-next").addEventListener("click", () => gotoStep(current + 1));
-  $("btn-last").addEventListener("click", () => gotoStep(META.length - 1));
+  $("btn-last").addEventListener("click", () => gotoStep(STEP_COUNT - 1));
   select.addEventListener("change", (e) => gotoStep(Number(e.target.value)));
+  $("btn-jump").addEventListener("click", () => {
+    const raw = $("step-jump").value.trim();
+    if (raw === "") return;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return;
+    gotoStep(Math.trunc(n));
+  });
+  $("step-jump").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("btn-jump").click();
+    }
+  });
   document.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT") return;
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
     if (e.key === "ArrowLeft") gotoStep(current - 1);
     if (e.key === "ArrowRight") gotoStep(current + 1);
   });
@@ -64,7 +95,8 @@
 
   function renderStep(step) {
     select.value = step.index;
-    $("step-label").textContent = `步骤 ${step.index} / ${META.length - 1}`;
+    $("step-label").textContent = `步骤 ${step.index} / ${STEP_COUNT - 1}`;
+    $("step-jump").value = step.index;
     $("step-title").textContent = step.title;
     $("step-narrative").textContent = step.narrative;
 
@@ -82,17 +114,47 @@
       body.appendChild(tr);
     });
 
-    $("attach-log").innerHTML = step.attachment_log
-      .map(
-        (l) => `<div class="tl-item ${l.action}">
-          <span class="tl-step">步${l.step}</span>
-          <span class="badge ${l.action}">${l.action === "attached" ? "接入" : "断开"}</span>
-          VNI ${l.vni} · <code>${esc(l.mac)}</code>
-          ${l.before ? `离开 ${esc(l.before)}` : ""}
-          ${l.after ? `→ 接入 ${esc(l.after)}` : "→ （未接入）"}
-        </div>`
-      )
-      .join("");
+    // The cumulative log can be long on a 10k-step record. Render the tail
+    // that matters for this step (most recent entries first) and let the
+    // operator expand the whole prefix on demand.
+    const LOG_PREVIEW = 40;
+    const log = step.attachment_log || [];
+    const logBox = $("attach-log");
+    const entries = log.slice(-LOG_PREVIEW);
+    logBox.innerHTML =
+      (log.length > LOG_PREVIEW
+        ? `<div class="log-more">本步累计接入流水 ${log.length} 条，仅显示最近 ${LOG_PREVIEW} 条 ` +
+          `<button type="button" id="btn-full-log">显示全部</button></div>`
+        : "") +
+      entries
+        .slice()
+        .reverse()
+        .map(
+          (l) => `<div class="tl-item ${l.action}">
+            <span class="tl-step">步${l.step}</span>
+            <span class="badge ${l.action}">${l.action === "attached" ? "接入" : "断开"}</span>
+            VNI ${l.vni} · <code>${esc(l.mac)}</code>
+            ${l.before ? `离开 ${esc(l.before)}` : ""}
+            ${l.after ? `→ 接入 ${esc(l.after)}` : "→ （未接入）"}
+          </div>`
+        )
+        .join("");
+    const fullBtn = $("btn-full-log");
+    if (fullBtn) {
+      fullBtn.addEventListener("click", () => {
+        logBox.innerHTML = log
+          .map(
+            (l) => `<div class="tl-item ${l.action}">
+              <span class="tl-step">步${l.step}</span>
+              <span class="badge ${l.action}">${l.action === "attached" ? "接入" : "断开"}</span>
+              VNI ${l.vni} · <code>${esc(l.mac)}</code>
+              ${l.before ? `离开 ${esc(l.before)}` : ""}
+              ${l.after ? `→ 接入 ${esc(l.after)}` : "→ （未接入）"}
+            </div>`
+          )
+          .join("");
+      });
+    }
 
     // RIBs
     $("ribs").innerHTML = step.vteps
@@ -222,4 +284,16 @@
 
   // initial load
   gotoStep(0);
+
+  // runtime diagnostics (bounded-state / replay-step counters)
+  fetch("/api/runtime")
+    .then((r) => r.json())
+    .then((d) => {
+      $("runtime-info").textContent =
+        `｜${d.steps} 步 · 常驻状态 ${d.resident_states}/${d.resident_state_limit}` +
+        ` · 单次最多重放 ${d.max_replay_steps} 步（实测 ${Math.max(d.max_step_replay, d.max_probe_replay)}）` +
+        ` · 接入流水 ${d.attachment_log_entries} 条 ×${d.attachment_log_copies}` +
+        ` · 数据源 ${d.source}`;
+    })
+    .catch(() => {});
 })();

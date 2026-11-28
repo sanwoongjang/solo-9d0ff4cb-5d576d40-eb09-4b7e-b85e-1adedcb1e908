@@ -19,6 +19,11 @@
   <button id="btn-next" type="button">下一步 ▶</button>
   <button id="btn-last" type="button">末步 ⏭</button>
   <select id="step-select" aria-label="选择步骤"></select>
+  <span class="jump">
+    <label for="step-jump">跳转</label>
+    <input id="step-jump" type="number" min="0" inputmode="numeric" placeholder="步号">
+    <button id="btn-jump" type="button">Go</button>
+  </span>
 </nav>
 
 <main>
@@ -35,19 +40,19 @@
     </p>
     <form id="probe-form" class="probe-form">
       <label>VNI
-        <input id="in-vni" name="vni" inputmode="numeric" value="100" required>
+        <input id="in-vni" name="vni" inputmode="numeric" value="{{ scenario.vms[0].vni if scenario.vms else 100 }}" required>
       </label>
       <label>目的 MAC
-        <input id="in-mac" name="mac" value="00:1a:2b:3c:4d:5e" required
+        <input id="in-mac" name="mac" value="{{ scenario.vms[0].mac if scenario.vms else '00:1a:2b:3c:4d:5e' }}" required
                spellcheck="false" autocomplete="off">
       </label>
       <button type="submit">试发</button>
     </form>
     <div class="quickfill">
       快速填入：
-      <button type="button" class="chip" data-vni="100" data-mac="00:1a:2b:3c:4d:5e">VNI100 · 迁移 VM</button>
-      <button type="button" class="chip" data-vni="200" data-mac="00:1a:2b:3c:4d:5e">VNI200 · 同 MAC</button>
-      <button type="button" class="chip" data-vni="100" data-mac="00:0c:29:77:88:99">VNI100 · 静止 VM</button>
+      {% for vm in scenario.vms[:4] %}
+      <button type="button" class="chip" data-vni="{{ vm.vni }}" data-mac="{{ vm.mac }}">VNI{{ vm.vni }} · {{ vm.name }}</button>
+      {% endfor %}
     </div>
     <div id="probe-results" class="probe-results"></div>
   </section>
@@ -79,11 +84,12 @@
 
 <footer class="footer">
   离线演示数据，无真实网络流量 · Flask + 原生 JavaScript
+  <span id="runtime-info" class="runtime-info"></span>
 </footer>
 
 <script>
   window.STEPS_META = {{ steps_meta | tojson }};
-  window.SCENARIO = {{ scenario | tojson }};
+  window.SCENARIO = {{ scenario_meta | tojson }};
 </script>
 <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>
