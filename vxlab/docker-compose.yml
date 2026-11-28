@@ -1,0 +1,13 @@
+services:
+  vxlab:
+    build: .
+    image: vxlab:latest
+    container_name: vxlab
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ scenario.title }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <h1>离线 VXLAN / EVPN 迁移排障台</h1>
+  <p class="sub">纯离线重放：实际接入变化 × 各 VTEP 的 EVPN MAC 通告/撤回 × 双发端单播对照</p>
+</header>
+
+<nav class="stepnav" aria-label="步骤跳转">
+  <button id="btn-first" type="button">⏮ 首步</button>
+  <button id="btn-prev" type="button">◀ 上一步</button>
+  <span id="step-label" class="step-label">– / –</span>
+  <button id="btn-next" type="button">下一步 ▶</button>
+  <button id="btn-last" type="button">末步 ⏭</button>
+  <select id="step-select" aria-label="选择步骤"></select>
+</nav>
+
+<main>
+  <section class="card">
+    <h2 id="step-title">加载中…</h2>
+    <p id="step-narrative" class="narrative"></p>
+  </section>
+
+  <section class="card probe-card">
+    <h2>单播试发对照</h2>
+    <p class="hint">
+      两台样例发端（leaf2 / leaf3）在<strong>同一步</strong>各自只用本机收到且仍有效的
+      同 VNI 通告；移动序号高的优先，撤回只移除对应来源的通告。
+    </p>
+    <form id="probe-form" class="probe-form">
+      <label>VNI
+        <input id="in-vni" name="vni" inputmode="numeric" value="100" required>
+      </label>
+      <label>目的 MAC
+        <input id="in-mac" name="mac" value="00:1a:2b:3c:4d:5e" required
+               spellcheck="false" autocomplete="off">
+      </label>
+      <button type="submit">试发</button>
+    </form>
+    <div class="quickfill">
+      快速填入：
+      <button type="button" class="chip" data-vni="100" data-mac="00:1a:2b:3c:4d:5e">VNI100 · 迁移 VM</button>
+      <button type="button" class="chip" data-vni="200" data-mac="00:1a:2b:3c:4d:5e">VNI200 · 同 MAC</button>
+      <button type="button" class="chip" data-vni="100" data-mac="00:0c:29:77:88:99">VNI100 · 静止 VM</button>
+    </div>
+    <div id="probe-results" class="probe-results"></div>
+  </section>
+
+  <div class="grid-2">
+    <section class="card">
+      <h2>实际接入（数据面）</h2>
+      <p class="hint">按 (VNI, MAC) 记录 VM 当前实际接入的 VTEP；两个 VNI 可含相同 MAC。</p>
+      <table class="data">
+        <thead><tr><th>VNI</th><th>MAC</th><th>实际接入 VTEP</th></tr></thead>
+        <tbody id="attach-body"></tbody>
+      </table>
+      <h3>接入变化流水</h3>
+      <div id="attach-log" class="timeline"></div>
+    </section>
+
+    <section class="card">
+      <h2>各 VTEP 有效 EVPN 通告（控制面 RIB）</h2>
+      <p class="hint">每个 (VNI, MAC) 只显示本机最优通告：移动序号高者胜，平局按来源 IP 小者胜。</p>
+      <div id="ribs"></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>本步 EVPN 通告 / 撤回事件</h2>
+    <div id="events"></div>
+  </section>
+</main>
+
+<footer class="footer">
+  离线演示数据，无真实网络流量 · Flask + 原生 JavaScript
+</footer>
+
+<script>
+  window.STEPS_META = {{ steps_meta | tojson }};
+  window.SCENARIO = {{ scenario | tojson }};
+</script>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

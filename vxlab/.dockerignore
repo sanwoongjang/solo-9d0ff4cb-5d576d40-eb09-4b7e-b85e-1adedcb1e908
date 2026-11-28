@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+.pylibs/
+.git/
+tests/
+README.md
+run_local.sh
